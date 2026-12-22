@@ -1,7 +1,7 @@
 "use strict";
 
 /*
- * 綜合型學科複習系統 v0.1.0
+ * 綜合型學科複習系統 v0.2.0
  * 功能：新增學科筆記（5 個關鍵字）→ 自動建立概念筆記 → 自動連結 → 學習缺口報告
  * 原則：只在標記區塊內寫入，不改動你原本寫的文字。
  */
@@ -23,6 +23,8 @@ const DEFAULT_SETTINGS = {
   weakLinks: 1, // 連入筆記數 <= 此值，視為薄弱
   rootMinLinks: 3, // 空殼且連入筆記數 >= 此值，視為根深無果
   minDefinitionChars: 30, // 定義字數低於此值，視為薄弱
+  autoRefreshOnStartup: true, // 開啟 Obsidian 時自動更新連結與報告
+  startupDelaySec: 5, // 載入完成後延遲幾秒再開始，避免拖慢開啟速度
 };
 
 const AUTO_START = "<!-- auto-links:start -->";
@@ -371,6 +373,17 @@ class SettingTab extends PluginSettingTab {
         })
       );
 
+    new Setting(containerEl)
+      .setName("開啟 Obsidian 時自動更新")
+      .setDesc("載入完成後在背景更新自動連結與缺口報告；考試週想省電可關閉")
+      .addToggle((t) =>
+        t.setValue(s.autoRefreshOnStartup).onChange(async (v) => {
+          s.autoRefreshOnStartup = v;
+          await this.plugin.saveSettings();
+        })
+      );
+    this.numberSetting(containerEl, "startupDelaySec", "自動更新延遲（秒）", "載入完成後等待幾秒再開始，避免拖慢開啟速度");
+
     this.numberSetting(containerEl, "weakLinks", "薄弱門檻：連入筆記數", "連入筆記數小於等於此值時，視為薄弱主題");
     this.numberSetting(containerEl, "rootMinLinks", "根深無果門檻：連入筆記數", "定義為空且連入筆記數大於等於此值時，提醒該收成了");
     this.numberSetting(containerEl, "minDefinitionChars", "薄弱門檻：定義字數", "「我的定義」少於此字數時，視為薄弱主題");
@@ -409,6 +422,22 @@ class SubjectReviewPlugin extends Plugin {
     });
     this.addRibbonIcon("network", "更新連結與缺口報告", () => this.refreshAll(true));
     this.addSettingTab(new SettingTab(this.app, this));
+
+    // 等 Obsidian 完全載入後，在背景自動更新（可在設定中關閉）
+    this.app.workspace.onLayoutReady(() => {
+      if (!this.settings.autoRefreshOnStartup) return;
+      const delay = Math.max(0, Number(this.settings.startupDelaySec) || 0) * 1000;
+      this.registerInterval(
+        window.setTimeout(() => this.autoRefresh(), delay)
+      );
+    });
+  }
+
+  async autoRefresh() {
+    const result = await this.refreshAll(false);
+    if (result && result.changed > 0) {
+      new Notice("自動更新：" + result.changed + " 篇筆記的相關概念已更新");
+    }
   }
 
   async loadSettings() {
@@ -504,7 +533,7 @@ class SubjectReviewPlugin extends Plugin {
     }
     this.busy = true;
     try {
-      await this._refreshAll(notify);
+      return await this._refreshAll(notify);
     } catch (e) {
       console.error("[學科複習系統]", e);
       new Notice("更新失敗：" + (e && e.message ? e.message : e));
@@ -518,7 +547,7 @@ class SubjectReviewPlugin extends Plugin {
     const conceptFiles = this.getConceptFiles();
     if (!conceptFiles.length) {
       if (notify) new Notice("還沒有概念筆記。請先用「新增學科筆記」建立。");
-      return;
+      return { changed: 0 };
     }
 
     // 讀取概念筆記（名稱、別名、定義字數）
@@ -609,6 +638,7 @@ class SubjectReviewPlugin extends Plugin {
       new Notice("已更新 " + changed + " 篇筆記的自動連結；缺口報告已更新");
       await this.app.workspace.getLeaf(false).openFile(reportFile);
     }
+    return { changed };
   }
 }
 

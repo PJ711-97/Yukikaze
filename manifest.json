@@ -1,7 +1,7 @@
 {
   "id": "subject-review-system",
   "name": "綜合型學科複習系統",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "minAppVersion": "1.5.0",
   "description": "輸入 5 個關鍵字建立學科筆記，自動建立概念筆記、連結相關筆記，並產生學習缺口報告。",
   "author": "PJ Wu",
