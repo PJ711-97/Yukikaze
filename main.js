@@ -1,7 +1,7 @@
 "use strict";
 
 /*
- * 綜合型學科複習系統 v0.2.0
+ * 綜合型學科複習系統 v0.3.0
  * 功能：新增學科筆記（5 個關鍵字）→ 自動建立概念筆記 → 自動連結 → 學習缺口報告
  * 原則：只在標記區塊內寫入，不改動你原本寫的文字。
  */
@@ -25,6 +25,10 @@ const DEFAULT_SETTINGS = {
   minDefinitionChars: 30, // 定義字數低於此值，視為薄弱
   autoRefreshOnStartup: true, // 開啟 Obsidian 時自動更新連結與報告
   startupDelaySec: 5, // 載入完成後延遲幾秒再開始，避免拖慢開啟速度
+  reportUseWikilinks: false, // 報告內用 [[連結]] 會在圖譜產生連線；預設關閉
+  linkRelatedNotes: true, // 筆記之間也自動互連
+  relatedMinShared: 2, // 至少共用幾個概念才算相關（標題被提到則不受限）
+  relatedMax: 5, // 每篇筆記最多列出幾篇相關筆記
 };
 
 const AUTO_START = "<!-- auto-links:start -->";
@@ -99,10 +103,36 @@ function replaceBlock(text, start, end, inner) {
   return text.replace(/\s*$/, "") + "\n\n" + block + "\n";
 }
 
-function applyAutoBlock(text, linkLines) {
-  if (!linkLines.length) return replaceBlock(text, AUTO_START, AUTO_END, null);
-  const inner = "## 相關概念（自動）\n" + linkLines.join(" ");
-  return replaceBlock(text, AUTO_START, AUTO_END, inner);
+function applyAutoBlock(text, conceptLines, noteLines) {
+  const notes = noteLines || [];
+  if (!conceptLines.length && !notes.length) {
+    return replaceBlock(text, AUTO_START, AUTO_END, null);
+  }
+  const parts = [];
+  if (conceptLines.length) parts.push("## 相關概念（自動）\n" + conceptLines.join(" "));
+  if (notes.length) parts.push("## 相關筆記（自動）\n" + notes.join(" "));
+  return replaceBlock(text, AUTO_START, AUTO_END, parts.join("\n\n"));
+}
+
+// entries: [{ path, name, hits:Set, hay }]；回傳第 i 篇的相關筆記路徑（分數高到低）
+// 相關 = 共用的概念數 >= minShared，或這篇內文提到了對方的標題（標題至少 3 個字）
+function pickRelatedNotes(entries, i, opts) {
+  const me = entries[i];
+  const minShared = Math.max(1, Number(opts.minShared) || 1);
+  const scored = [];
+  for (let j = 0; j < entries.length; j++) {
+    if (j === i) continue;
+    const other = entries[j];
+    let shared = 0;
+    for (const p of me.hits) if (other.hits.has(p)) shared++;
+    const titleMentioned =
+      other.name.length >= 3 && containsTerm(me.hay, other.name.toLowerCase());
+    if (titleMentioned || shared >= minShared) {
+      scored.push({ path: other.path, score: shared + (titleMentioned ? 100 : 0) });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));
+  return scored.slice(0, Math.max(0, Number(opts.max) || 0)).map((x) => x.path);
 }
 
 function applySourcesBlock(text, inner) {
@@ -384,6 +414,28 @@ class SettingTab extends PluginSettingTab {
       );
     this.numberSetting(containerEl, "startupDelaySec", "自動更新延遲（秒）", "載入完成後等待幾秒再開始，避免拖慢開啟速度");
 
+    new Setting(containerEl)
+      .setName("報告內使用 [[連結]]")
+      .setDesc("開啟後報告會連到每個概念，圖譜上會多出一個連到所有概念的中心點；預設關閉，改用不影響圖譜的連結")
+      .addToggle((t) =>
+        t.setValue(s.reportUseWikilinks).onChange(async (v) => {
+          s.reportUseWikilinks = v;
+          await this.plugin.saveSettings();
+        })
+      );
+
+    new Setting(containerEl)
+      .setName("筆記之間自動互連")
+      .setDesc("在筆記最後列出共用概念的其他筆記，或內文提到其標題的筆記")
+      .addToggle((t) =>
+        t.setValue(s.linkRelatedNotes).onChange(async (v) => {
+          s.linkRelatedNotes = v;
+          await this.plugin.saveSettings();
+        })
+      );
+    this.numberSetting(containerEl, "relatedMinShared", "相關筆記門檻：共用概念數", "至少共用幾個概念才互連；數字越小連線越多、圖譜越密");
+    this.numberSetting(containerEl, "relatedMax", "每篇最多相關筆記數", "避免單篇筆記連到太多其他筆記");
+
     this.numberSetting(containerEl, "weakLinks", "薄弱門檻：連入筆記數", "連入筆記數小於等於此值時，視為薄弱主題");
     this.numberSetting(containerEl, "rootMinLinks", "根深無果門檻：連入筆記數", "定義為空且連入筆記數大於等於此值時，提醒該收成了");
     this.numberSetting(containerEl, "minDefinitionChars", "薄弱門檻：定義字數", "「我的定義」少於此字數時，視為薄弱主題");
@@ -524,6 +576,45 @@ class SubjectReviewPlugin extends Plugin {
     new Notice("已建立「" + title + "」與 " + kws.length + " 個關鍵字的概念筆記");
   }
 
+  /* ---------- 缺口報告：永遠只有一個檔案 ---------- */
+
+  async writeReport(reportPath, report) {
+    const { vault } = this.app;
+    const stamp = (t) => t.replace(/^> 更新時間：.*$/m, "");
+    const existing = vault.getAbstractFileByPath(reportPath);
+    if (existing instanceof TFile) {
+      // 內容（不含時間）沒變就不寫入，避免雲端同步產生衝突副本
+      if (stamp(await vault.cachedRead(existing)) !== stamp(report)) {
+        await vault.modify(existing, report);
+      }
+      return existing;
+    }
+    const slash = reportPath.lastIndexOf("/");
+    if (slash > 0) await this.ensureFolder(reportPath.slice(0, slash));
+    try {
+      return await vault.create(reportPath, report);
+    } catch (e) {
+      const again = vault.getAbstractFileByPath(reportPath);
+      if (again instanceof TFile) {
+        await vault.modify(again, report);
+        return again;
+      }
+      throw e;
+    }
+  }
+
+  async openReport(file) {
+    const { workspace } = this.app;
+    let target = null;
+    workspace.iterateAllLeaves((leaf) => {
+      if (!target && leaf.view && leaf.view.file && leaf.view.file.path === file.path) {
+        target = leaf;
+      }
+    });
+    if (target) workspace.setActiveLeaf(target, { focus: true });
+    else await workspace.getLeaf(false).openFile(file);
+  }
+
   /* ---------- 更新連結與報告 ---------- */
 
   async refreshAll(notify) {
@@ -573,8 +664,8 @@ class SubjectReviewPlugin extends Plugin {
     }
     const sources = new Map(concepts.map((c) => [c.path, new Set()]));
 
-    // 一般筆記：找出相關概念，寫入自動區塊
-    let changed = 0;
+    // 第一輪：每篇一般筆記提到了哪些概念
+    const entries = [];
     for (const f of this.getRegularFiles()) {
       const text = await vault.cachedRead(f);
       const hits = findMentions(text, concepts);
@@ -589,14 +680,36 @@ class SubjectReviewPlugin extends Plugin {
         if (dest && sources.has(dest.path)) hits.add(dest.path);
       }
 
-      const linkLines = [];
-      for (const c of concepts) {
-        if (!hits.has(c.path)) continue;
-        sources.get(c.path).add(f);
-        linkLines.push("[[" + metadataCache.fileToLinktext(c.file, f.path) + "|" + c.name + "]]");
-      }
-      if (applyAutoBlock(text, linkLines) !== text) {
-        await vault.process(f, (data) => applyAutoBlock(data, linkLines));
+      for (const c of concepts) if (hits.has(c.path)) sources.get(c.path).add(f);
+      entries.push({
+        file: f,
+        path: f.path,
+        name: f.basename,
+        text,
+        hits,
+        hay: stripForMatching(text).toLowerCase(),
+      });
+    }
+
+    // 第二輪：寫入自動區塊（相關概念＋相關筆記）
+    const byPath = new Map(entries.map((e) => [e.path, e]));
+    let changed = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const conceptLines = concepts
+        .filter((c) => e.hits.has(c.path))
+        .map((c) => "[[" + metadataCache.fileToLinktext(c.file, e.path) + "|" + c.name + "]]");
+      const noteLines = this.settings.linkRelatedNotes
+        ? pickRelatedNotes(entries, i, {
+            minShared: this.settings.relatedMinShared,
+            max: this.settings.relatedMax,
+          }).map((p) => {
+            const o = byPath.get(p);
+            return "[[" + metadataCache.fileToLinktext(o.file, e.path) + "|" + o.name + "]]";
+          })
+        : [];
+      if (applyAutoBlock(e.text, conceptLines, noteLines) !== e.text) {
+        await vault.process(e.file, (data) => applyAutoBlock(data, conceptLines, noteLines));
         changed++;
       }
     }
@@ -620,23 +733,24 @@ class SubjectReviewPlugin extends Plugin {
       const incoming = sources.get(c.path).size;
       const item = { name: c.name, incoming, defChars: c.defChars };
       item.group = classify(item, this.settings);
-      item.link = "[[" + metadataCache.fileToLinktext(c.file, reportPath) + "|" + c.name + "]]";
+      item.link = this.settings.reportUseWikilinks
+        ? "[[" + metadataCache.fileToLinktext(c.file, reportPath) + "|" + c.name + "]]"
+        : "[" +
+          c.name +
+          "](obsidian://open?vault=" +
+          encodeURIComponent(vault.getName()) +
+          "&file=" +
+          encodeURIComponent(c.path.replace(/\.md$/, "")).replace(/\(/g, "%28").replace(/\)/g, "%29") +
+          ")";
       return item;
     });
     const report = buildReport(items, this.settings, new Date());
 
-    let reportFile = vault.getAbstractFileByPath(reportPath);
-    if (reportFile instanceof TFile) {
-      await vault.modify(reportFile, report);
-    } else {
-      const slash = reportPath.lastIndexOf("/");
-      if (slash > 0) await this.ensureFolder(reportPath.slice(0, slash));
-      reportFile = await vault.create(reportPath, report);
-    }
+    const reportFile = await this.writeReport(reportPath, report);
 
     if (notify) {
       new Notice("已更新 " + changed + " 篇筆記的自動連結；缺口報告已更新");
-      await this.app.workspace.getLeaf(false).openFile(reportFile);
+      await this.openReport(reportFile);
     }
     return { changed };
   }
@@ -650,6 +764,7 @@ module.exports.__test = {
   readFrontmatter,
   replaceBlock,
   applyAutoBlock,
+  pickRelatedNotes,
   applySourcesBlock,
   findMentions,
   extractWikilinks,
